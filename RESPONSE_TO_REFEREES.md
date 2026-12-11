@@ -4,7 +4,7 @@
 **Reviewers Addressed:**
 - **Referee #1 (Codex):** [`peer review/referee-1-review.md`](peer%20review/referee-1-review.md) — full-repo forensic audit, rolling out-of-sample evaluation (`2000–2025`), attained-age and conditional-fame verifications.
 - **Referee #2 (Grok):** [`peer review/referee-2-review.md`](peer%20review/referee-2-review.md) — full-repo audit, penalized Poisson GAM (`~302.1`), 5-year bracket and `2000–2025` baseline checks.
-- **Blind Replication (Claude) & Synthesis:** [`peer review/Claude_blind_review.zip`](peer%20review/Claude_blind_review.zip) (`REPORT.md`, `celebrity_mortality_2026.py`) and [`peer review/claude-review-comparison.md`](peer%20review/claude-review-comparison.md) — unanchored person-day analysis from `data/wikidata_combined_sl25.csv` alone (`15-yr` trailing log-linear trend, `18` robustness variants, positive controls, statistical power / MDE).
+- **Blind Replication (Claude) & Synthesis:** [`peer review/claude-blind/REPORT.md`](peer%20review/claude-blind/REPORT.md), [`peer review/claude-blind/celebrity_mortality_2026.py`](peer%20review/claude-blind/celebrity_mortality_2026.py), and [`peer review/claude-review-comparison.md`](peer%20review/claude-review-comparison.md) — unanchored person-day analysis from `data/wikidata_combined_sl25.csv` alone (`15-yr` trailing log-linear trend, `18` robustness variants, positive controls, statistical power / MDE).
 
 > **Status Note:** This document sets out our formal response and planned v2 revisions. **No code, data, or report changes have been executed yet** pending review sign-off.
 
