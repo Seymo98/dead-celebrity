@@ -1,0 +1,12 @@
+check,value,action
+Input SHA-256,59f5fca027723561536cac474c2c8f82948776da17dad177cd215c04360e6aff,verified
+Raw rows / columns,41297 / 10,
+Duplicate IDs in combined CSV,0,
+Unknown death-date nodes (genid/.well-known),6,"excluded: Q152850, Q2155577, Q2314003, Q264924, Q3138196, Q367196"
+Death date precedes birth date,1,excluded: Q2313992
+Eligible analysis cohort,41290,retained
+Eligible cohort with dated death,13318,
+Birth dates on 1 January (cohort),444,kept; No-Jan-1 sensitivity
+Death dates on 1 January (all years),60,kept; No-Jan-1 sensitivity
+Death dates on 1 January 2026,0,
+Undated individuals aged 100+ at snapshot,22,excluded by age cap 18-99
