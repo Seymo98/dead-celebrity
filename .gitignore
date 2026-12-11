@@ -1,0 +1,20 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ipynb_checkpoints/
+
+# macOS Finder metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Local environment / secrets (just in case)
+.env
+*.pem
+*.key
+
+# Local archives
+*.zip
