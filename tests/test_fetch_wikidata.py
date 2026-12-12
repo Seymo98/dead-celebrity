@@ -336,6 +336,217 @@ class TestFetchWikidataOffline(unittest.TestCase):
             self.assertEqual(w2i.loc["Q40", "live_dod"], "2026-12-09T00:00:00Z")
             self.assertEqual(w1i.loc["Q40", "live_dods_all"], "2026-12-09T00:00:00Z;2026-12-11T00:00:00Z")
 
+    def test_custom_output_root_isolates_wave_labels_protects_canonical_and_distinguishes_resume(self) -> None:
+        def make_rows(n_people: int) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {
+                        "person": f"http://www.wikidata.org/entity/Q{500 + i}",
+                        "dob": f"195{i % 9}-05-0{min(i + 1, 9)}T00:00:00Z",
+                        "dod": "",
+                        "sitelinks": str(30 + i),
+                    }
+                    for i in range(n_people)
+                ]
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            fake_data = tdp / "data"
+            fake_data.mkdir()
+            canon_csv = fake_data / "wikidata_combined_sl25.csv"
+            canon_csv.write_text("id,dob\nQ_CANON,1920-01-01T00:00:00Z\n")
+            canon_sha = sha256_bytes(canon_csv)
+
+            custom_root = tdp / "custom_waves"
+            state = {"n": 7}
+
+            def mock_query(q, **kw):
+                return make_rows(state["n"])
+
+            with mock.patch.object(fw, "DATA_DIR", fake_data), mock.patch.object(
+                fw, "execute_sparql_csv", side_effect=mock_query
+            ), mock.patch.object(fw.time, "sleep", return_value=None):
+                res_w1 = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1950,
+                    min_sitelinks=25,
+                    force=False,
+                    output_root=custom_root,
+                    wave_label="wave_one",
+                )
+            self.assertEqual(res_w1["n_people"], 7)
+            w1_sha = sha256_bytes(res_w1["combined_path"])
+
+            # Re-running wave_one as a fresh pull (resume=False, force=False) must fail safely
+            with mock.patch.object(fw, "DATA_DIR", fake_data):
+                with self.assertRaises(FileExistsError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1950,
+                        min_sitelinks=25,
+                        force=False,
+                        output_root=custom_root,
+                        wave_label="wave_one",
+                        resume=False,
+                    )
+
+            # Add an 8th person, run wave_two on SAME custom_root and wave_three on DATA_DIR -> sees 8 while w1 & canonical stay unchanged
+            state["n"] = 8
+            with mock.patch.object(fw, "DATA_DIR", fake_data), mock.patch.object(
+                fw, "execute_sparql_csv", side_effect=mock_query
+            ), mock.patch.object(fw.time, "sleep", return_value=None):
+                res_w2 = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1950,
+                    min_sitelinks=25,
+                    force=False,
+                    output_root=custom_root,
+                    wave_label="wave_two",
+                )
+                res_w3 = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1950,
+                    min_sitelinks=25,
+                    force=True,
+                    output_root=fake_data,
+                    wave_label="wave_under_data",
+                )
+
+            self.assertEqual(res_w2["n_people"], 8)
+            self.assertEqual(res_w3["n_people"], 8)
+            self.assertEqual(sha256_bytes(res_w1["combined_path"]), w1_sha)
+            self.assertEqual(sha256_bytes(canon_csv), canon_sha)
+
+    def test_interrupted_split_decade_resume_restores_all_statements(self) -> None:
+        def stmt_row(qid: str, dob: str, stmt_id: str, prec: str = "11") -> dict[str, str]:
+            return {
+                "person": f"http://www.wikidata.org/entity/{qid}",
+                "dobStmt": stmt_id,
+                "dob": dob,
+                "dobRaw": dob,
+                "dobValueKind": "time",
+                "dobPrecision": prec,
+                "dobCalendar": "Q1985727",
+                "dodStmt": "",
+                "dod": "",
+                "dodRaw": "",
+                "dodValueKind": "",
+                "dodPrecision": "",
+                "dodCalendar": "",
+                "sitelinks": "40",
+            }
+
+        # 8 statements across 6 people in 1950-1959 (4 in 1950-54, 4 in 1955-59) + 1 statement in 1960-1969 = 9 total
+        rows_50_54 = [
+            stmt_row("Q1", "1951-01-01T00:00:00Z", "s1a", "9"),
+            stmt_row("Q1", "1951-05-01T00:00:00Z", "s1b", "11"),
+            stmt_row("Q2", "1952-03-04T00:00:00Z", "s2a", "11"),
+            stmt_row("Q3", "1954-07-08T00:00:00Z", "s3a", "11"),
+        ]
+        rows_55_59 = [
+            stmt_row("Q4", "1955-02-02T00:00:00Z", "s4a", "11"),
+            stmt_row("Q4", "1956-02-02T00:00:00Z", "s4b", "9"),
+            stmt_row("Q5", "1957-08-09T00:00:00Z", "s5a", "11"),
+            stmt_row("Q6", "1959-11-12T00:00:00Z", "s6a", "11"),
+        ]
+        rows_60_69 = [stmt_row("Q7", "1962-04-05T00:00:00Z", "s7a", "11")]
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            root = tdp / "waves"
+
+            def make_side_effect(fail_1960s: bool):
+                def _fn(q, **kw):
+                    if '1950-01-01T00:00:00Z' in q and '1960-01-01T00:00:00Z' in q:
+                        raise fw.QueryTimeoutError("Forced 1950s timeout")
+                    if '1950-01-01T00:00:00Z' in q and '1955-01-01T00:00:00Z' in q:
+                        return pd.DataFrame(rows_50_54)
+                    if '1955-01-01T00:00:00Z' in q and '1960-01-01T00:00:00Z' in q:
+                        return pd.DataFrame(rows_55_59)
+                    if fail_1960s:
+                        raise RuntimeError("Simulated mid-run failure on 1960s")
+                    return pd.DataFrame(rows_60_69)
+                return _fn
+
+            # 1. Interrupted run: 1950s splits and finishes, 1960s aborts
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(True)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                with self.assertRaises(RuntimeError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1960,
+                        min_sitelinks=25,
+                        include_precision=True,
+                        output_root=root,
+                        wave_label="interrupted_run",
+                        resume=False,
+                    )
+
+            # 2. Resume interrupted run -> must restore all 8 split-decade statements + 1960s = 9 total
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(False)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                res_resumed = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1960,
+                    min_sitelinks=25,
+                    include_precision=True,
+                    output_root=root,
+                    wave_label="interrupted_run",
+                    resume=True,
+                )
+
+            # 3. Clean uninterrupted baseline run for comparison
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(False)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                res_clean = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1960,
+                    min_sitelinks=25,
+                    include_precision=True,
+                    output_root=root,
+                    wave_label="clean_run",
+                    resume=False,
+                )
+
+            st_resumed = pd.read_csv(res_resumed["stmt_combined_path"])
+            st_clean = pd.read_csv(res_clean["stmt_combined_path"])
+            self.assertEqual(res_resumed["n_people"], 7)
+            self.assertEqual(len(st_resumed), 9)
+            self.assertEqual(st_resumed.groupby("id").size().to_dict(), st_clean.groupby("id").size().to_dict())
+
+    def test_same_year_death_date_tiebreak_with_and_without_precision(self) -> None:
+        cutoff = pd.Timestamp("2026-12-10")
+        row_dec09_plain = {"person": "http://www.wikidata.org/entity/Q888", "dob": "1945-06-10T00:00:00Z", "dod": "2026-12-09T00:00:00Z", "sitelinks": "30"}
+        row_dec11_plain = {"person": "http://www.wikidata.org/entity/Q888", "dob": "1945-06-10T00:00:00Z", "dod": "2026-12-11T00:00:00Z", "sitelinks": "30"}
+
+        df_plain_a = fw.clean_raw_df(pd.DataFrame([row_dec09_plain, row_dec11_plain]))
+        df_plain_b = fw.clean_raw_df(pd.DataFrame([row_dec11_plain, row_dec09_plain]))
+        self.assertEqual(df_plain_a.iloc[0]["dod"], "2026-12-09T00:00:00Z")
+        self.assertEqual(df_plain_b.iloc[0]["dod"], "2026-12-09T00:00:00Z")
+        self.assertTrue(pd.Timestamp(df_plain_a.iloc[0]["dod"][:10]) <= cutoff)
+        self.assertTrue(pd.Timestamp(df_plain_b.iloc[0]["dod"][:10]) <= cutoff)
+
+        row_dec09_prec = {
+            **row_dec09_plain,
+            "dobStmt": "sb", "dobRaw": "1945-06-10T00:00:00Z", "dobValueKind": "time", "dobPrecision": "11", "dobCalendar": "Q1985727",
+            "dodStmt": "sd1", "dodRaw": "2026-12-09T00:00:00Z", "dodValueKind": "time", "dodPrecision": "11", "dodCalendar": "Q1985727",
+        }
+        row_dec11_prec = {
+            **row_dec11_plain,
+            "dobStmt": "sb", "dobRaw": "1945-06-10T00:00:00Z", "dobValueKind": "time", "dobPrecision": "11", "dobCalendar": "Q1985727",
+            "dodStmt": "sd2", "dodRaw": "2026-12-11T00:00:00Z", "dodValueKind": "time", "dodPrecision": "11", "dodCalendar": "Q1985727",
+        }
+        df_prec_a = fw.clean_raw_df(pd.DataFrame([row_dec09_prec, row_dec11_prec]))
+        df_prec_b = fw.clean_raw_df(pd.DataFrame([row_dec11_prec, row_dec09_prec]))
+        self.assertEqual(df_prec_a.iloc[0]["dod"], "2026-12-09T00:00:00Z")
+        self.assertEqual(df_prec_b.iloc[0]["dod"], "2026-12-09T00:00:00Z")
+        self.assertTrue(pd.Timestamp(df_prec_a.iloc[0]["dod"][:10]) <= cutoff)
+        self.assertTrue(pd.Timestamp(df_prec_b.iloc[0]["dod"][:10]) <= cutoff)
+
     def test_canonical_frozen_extract_unchanged(self) -> None:
         if CANONICAL_CSV.exists():
             self.assertEqual(sha256_bytes(CANONICAL_CSV), EXPECTED_CANONICAL_SHA256)
