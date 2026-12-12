@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import io
 import json
+import os
 import random
 import time
 from pathlib import Path
@@ -467,6 +469,56 @@ def clean_raw_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     return _deduplicate_person_df(df).loc[:, keep_cols].reset_index(drop=True)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def _load_verified_subchunk(
+    sub_cache: Path,
+    sub_meta: Path,
+    stmt_file: Path,
+) -> Optional[pd.DataFrame]:
+    """
+    Verify subchunk CSV + metadata + corresponding statement CSV integrity before reuse.
+    Returns cached DataFrame only if all files exist and row counts + SHA-256 hashes match.
+    """
+    if not (sub_cache.exists() and sub_meta.exists() and stmt_file.exists()):
+        return None
+    try:
+        meta = json.loads(sub_meta.read_text(encoding="utf-8"))
+        if _sha256_file(sub_cache) != meta.get("people_sha256"):
+            return None
+        if _sha256_file(stmt_file) != meta.get("stmt_sha256"):
+            return None
+        df_sub = pd.read_csv(sub_cache)
+        df_stmt = pd.read_csv(stmt_file)
+        if len(df_sub) != int(meta.get("n_people", -1)):
+            return None
+        if len(df_stmt) != int(meta.get("n_statements", -1)):
+            return None
+        return df_sub
+    except Exception:
+        return None
+
+
 def fetch_range_recursive(
     start_year: int,
     end_year: int,
@@ -478,21 +530,26 @@ def fetch_range_recursive(
     produced_stmt_files: Optional[list[Path]] = None,
 ) -> pd.DataFrame:
     """
-    Fetch [start_year, end_year] with subchunk caching and pre-deduplication statement
-    archival. If the query times out, splits into 5-year chunks (and smaller if needed),
+    Fetch [start_year, end_year] with checksum-verified subchunk caching and pre-deduplication
+    statement archival. If the query times out, splits into 5-year chunks (and smaller if needed),
     merging children under the identical deduplication precedence as unsplit ranges.
     """
     suffix = "_prec" if include_precision else ""
     sub_dir = subchunk_dir or SUB_DIR
     sub_cache = sub_dir / f"wikidata_birth_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.csv"
+    sub_meta = sub_dir / f"wikidata_birth_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.meta.json"
     stmt_dir = statement_archive_dir or STMT_DIR
     stmt_file = stmt_dir / f"wikidata_statements_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.csv"
     raw_resp_file = stmt_dir / f"wikidata_raw_response_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.csv"
-    if sub_cache.exists() and not force:
-        print(f"  Using cached subchunk {sub_cache}")
-        if produced_stmt_files is not None and stmt_file.exists():
-            produced_stmt_files.append(stmt_file)
-        return pd.read_csv(sub_cache)
+    if not force:
+        cached_sub = _load_verified_subchunk(sub_cache, sub_meta, stmt_file)
+        if cached_sub is not None:
+            print(f"  Using verified cached subchunk {sub_cache}")
+            if produced_stmt_files is not None:
+                produced_stmt_files.append(stmt_file)
+            return cached_sub
+        if sub_cache.exists() or sub_meta.exists():
+            print(f"  [Cache incomplete or corrupted for {start_year}-{end_year}; re-fetching]")
 
     span = end_year - start_year + 1
     query = build_query(start_year, end_year, min_sitelinks, include_precision=include_precision)
@@ -504,16 +561,26 @@ def fetch_range_recursive(
         stmt_dir.mkdir(parents=True, exist_ok=True)
         raw_df_stamped = raw_df.copy()
         raw_df_stamped["query_utc"] = query_utc
-        raw_df_stamped.to_csv(raw_resp_file, index=False)
+        _atomic_write_csv(raw_df_stamped, raw_resp_file)
         stmt_df = extract_statement_records(raw_df, query_utc=query_utc)
-        stmt_df.to_csv(stmt_file, index=False)
+        _atomic_write_csv(stmt_df, stmt_file)
         if produced_stmt_files is not None:
             produced_stmt_files.append(stmt_file)
         df = clean_raw_df(raw_df)
         print(f"  -> {len(df):,} unique people ({len(stmt_df):,} statements) in {time.time() - t0:.1f}s")
         if span < 10:
             sub_dir.mkdir(parents=True, exist_ok=True)
-            df.to_csv(sub_cache, index=False)
+            _atomic_write_csv(df, sub_cache)
+            sub_meta_payload = {
+                "start_year": start_year,
+                "end_year": end_year,
+                "n_people": len(df),
+                "people_sha256": _sha256_file(sub_cache),
+                "stmt_file": stmt_file.name,
+                "n_statements": len(stmt_df),
+                "stmt_sha256": _sha256_file(stmt_file),
+            }
+            _atomic_write_text(sub_meta, json.dumps(sub_meta_payload, indent=2))
         return df
     except QueryTimeoutError as exc:
         print(f"  [Timeout on {start_year}-{end_year} after {time.time() - t0:.1f}s]: {exc}")
@@ -850,38 +917,123 @@ def _resolve_wave_root(
     suffix: str,
     resume: bool,
     force: bool,
-) -> tuple[str, Path]:
+    start_decade: int,
+    end_decade: int,
+    include_precision: bool,
+) -> tuple[str, Path, Path]:
     """
-    Resolve an isolated directory `<base_root>/<wave_ts>` for a cohort pull, protecting
-    existing waves on fresh collections and refusing to write directly into canonical DATA_DIR.
+    Resolve an isolated directory `<base_root>/<wave_ts>` for a cohort pull, enforcing
+    strict separation between fresh collections and `--resume` (requiring an existing wave
+    with matching collection settings and non-completed status), while protecting DATA_DIR.
     """
     root_dir = Path(base_root) if base_root is not None else COHORT_WAVE_DIR
-    if wave_label is not None:
-        if wave_label in ("", ".", "..") or Path(wave_label).name != wave_label or "/" in wave_label or "\\" in wave_label:
+    if resume:
+        if not wave_label:
+            raise ValueError("--resume requires an explicit --wave-label naming an existing incomplete wave.")
+        if wave_label in (".", "..") or Path(wave_label).name != wave_label or "/" in wave_label or "\\" in wave_label:
             raise ValueError(f"Invalid wave_label: {wave_label!r}")
         wave_ts = wave_label
         run_root = root_dir / wave_ts
-        if run_root.exists() and any(run_root.iterdir()) and not resume and not force:
-            raise FileExistsError(
-                f"Wave root {run_root} already exists. Pass a distinct --wave-label for a new collection, "
-                "--resume to continue an interrupted wave, or --force to re-fetch within that wave directory."
+        meta_path = run_root / "wave_metadata.json"
+        if not run_root.exists() or not meta_path.exists():
+            raise FileNotFoundError(
+                f"Cannot resume unknown or uninitialized wave {run_root}: wave_metadata.json not found."
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        requested = {
+            "start_decade": int(start_decade),
+            "end_decade": int(end_decade),
+            "min_sitelinks": int(min_sitelinks),
+            "include_precision": bool(include_precision),
+        }
+        recorded = {
+            "start_decade": int(meta["start_decade"]),
+            "end_decade": int(meta["end_decade"]),
+            "min_sitelinks": int(meta["min_sitelinks"]),
+            "include_precision": bool(meta["include_precision"]),
+        }
+        if requested != recorded:
+            raise ValueError(
+                f"Cannot resume wave {wave_ts} with mismatched settings: "
+                f"recorded={recorded}, requested={requested}."
+            )
+        if meta.get("status") == "completed" and not force:
+            raise RuntimeError(
+                f"Wave {wave_ts} at {run_root} is already marked completed; refusing to overwrite on --resume."
             )
     else:
-        base_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        wave_ts = base_ts
-        run_root = root_dir / wave_ts
-        if not resume:
+        if wave_label is not None:
+            if wave_label in ("", ".", "..") or Path(wave_label).name != wave_label or "/" in wave_label or "\\" in wave_label:
+                raise ValueError(f"Invalid wave_label: {wave_label!r}")
+            wave_ts = wave_label
+            run_root = root_dir / wave_ts
+            if run_root.exists() and any(run_root.iterdir()) and not force:
+                raise FileExistsError(
+                    f"Wave root {run_root} already exists. Pass a distinct --wave-label for a new collection, "
+                    "--resume to continue an interrupted wave, or --force to re-fetch within that wave directory."
+                )
+        else:
+            base_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            wave_ts = base_ts
+            run_root = root_dir / wave_ts
             counter = 2
             while run_root.exists():
                 wave_ts = f"{base_ts}_{counter}"
                 run_root = root_dir / wave_ts
                 counter += 1
+        meta_path = run_root / "wave_metadata.json"
 
     canon_csv = (DATA_DIR / f"wikidata_combined_sl{min_sitelinks}.csv").resolve()
     target_csv = (run_root / f"wikidata_combined_sl{min_sitelinks}{suffix}.csv").resolve()
     if run_root.resolve() == DATA_DIR.resolve() or target_csv == canon_csv:
         raise RuntimeError(f"Refusing to overwrite protected canonical location {DATA_DIR}")
-    return wave_ts, run_root
+    return wave_ts, run_root, meta_path
+
+
+def _load_verified_decade(
+    cache_path: Path,
+    prov_path: Path,
+    run_stmt_dir: Path,
+) -> Optional[tuple[pd.DataFrame, list[Path]]]:
+    """Verify decade people CSV + provenance + all leaf statement files & hashes before resume reuse."""
+    if not (cache_path.exists() and prov_path.exists()):
+        return None
+    try:
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        if _sha256_file(cache_path) != prov.get("people_sha256"):
+            return None
+        df_dec = pd.read_csv(cache_path)
+        if len(df_dec) != int(prov.get("n_people", -1)):
+            return None
+
+        stmt_entries = prov.get("statement_files", [])
+        if not stmt_entries:
+            return None
+        stmt_paths: list[Path] = []
+        total_stmt_rows = 0
+        for entry in stmt_entries:
+            if isinstance(entry, dict):
+                fname = entry["name"]
+                exp_rows = int(entry["n_rows"])
+                exp_sha = entry["sha256"]
+            else:
+                # Backwards-compat for plain filename strings requires full row-sum check below
+                fname, exp_rows, exp_sha = str(entry), None, None
+            sp = run_stmt_dir / fname
+            if not sp.exists():
+                return None
+            if exp_sha is not None and _sha256_file(sp) != exp_sha:
+                return None
+            n_r = len(pd.read_csv(sp))
+            if exp_rows is not None and n_r != exp_rows:
+                return None
+            total_stmt_rows += n_r
+            stmt_paths.append(sp)
+        if total_stmt_rows != int(prov.get("expected_statement_rows", -1)):
+            return None
+        return df_dec, stmt_paths
+    except Exception:
+        return None
 
 
 def run_cohort_pull(
@@ -895,19 +1047,21 @@ def run_cohort_pull(
     resume: bool = False,
 ) -> dict[str, Any]:
     """
-    Execute a birth-decade cohort pull into an isolated wave directory `<root>/<wave_label>`
-    (never overwriting the canonical frozen CSV or differently labelled waves) and record
-    per-decade statement provenance so interrupted runs restore all split/unsplit leaf
-    statements on `--resume`.
+    Execute a birth-decade cohort pull into `<root>/<wave_label>`, recording wave settings/status
+    and per-decade SHA-256 provenance so `--resume` binds strictly to existing waves with matching
+    settings and recovers incomplete partial caches safely.
     """
     suffix = "_prec" if include_precision else ""
-    wave_ts, run_root = _resolve_wave_root(
+    wave_ts, run_root, meta_path = _resolve_wave_root(
         base_root=output_root,
         wave_label=wave_label,
         min_sitelinks=min_sitelinks,
         suffix=suffix,
         resume=resume,
         force=force,
+        start_decade=start_decade,
+        end_decade=end_decade,
+        include_precision=include_precision,
     )
     run_raw_dir = run_root / "raw"
     run_sub_dir = run_raw_dir / "subchunks"
@@ -915,6 +1069,18 @@ def run_cohort_pull(
     run_raw_dir.mkdir(parents=True, exist_ok=True)
     run_sub_dir.mkdir(parents=True, exist_ok=True)
     run_stmt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Record initial wave metadata BEFORE issuing queries so an interrupted run can be resumed cleanly
+    wave_meta = {
+        "wave_label": wave_ts,
+        "start_decade": int(start_decade),
+        "end_decade": int(end_decade),
+        "min_sitelinks": int(min_sitelinks),
+        "include_precision": bool(include_precision),
+        "status": "in_progress",
+        "started_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    _atomic_write_text(meta_path, json.dumps(wave_meta, indent=2))
 
     all_dfs = []
     produced_stmt_files: list[Path] = []
@@ -924,44 +1090,50 @@ def run_cohort_pull(
         cache_path = run_raw_dir / f"wikidata_birth_{decade}_{end_yr}_sl{min_sitelinks}{suffix}.csv"
         prov_path = run_raw_dir / f"wikidata_birth_{decade}_{end_yr}_sl{min_sitelinks}{suffix}.provenance.json"
 
-        resumed_ok = False
-        if resume and not force and cache_path.exists() and prov_path.exists():
-            try:
-                prov = json.loads(prov_path.read_text(encoding="utf-8"))
-                stmt_paths = [run_stmt_dir / fname for fname in prov.get("statement_files", [])]
-                if stmt_paths and all(p.exists() for p in stmt_paths):
-                    stmt_count = sum(len(pd.read_csv(p)) for p in stmt_paths)
-                    if stmt_count == int(prov.get("expected_statement_rows", -1)):
-                        print(f"Resuming cached {cache_path} ({len(stmt_paths)} verified statement file(s))")
-                        df_dec = pd.read_csv(cache_path)
-                        produced_stmt_files.extend(stmt_paths)
-                        resumed_ok = True
-            except Exception as exc:
-                print(f"  [Resume check failed for {cache_path}: {exc}; re-fetching decade]")
+        verified = None
+        if resume and not force:
+            verified = _load_verified_decade(cache_path, prov_path, run_stmt_dir)
+            if verified is not None:
+                df_dec, stmt_paths = verified
+                print(f"Resuming verified {cache_path} ({len(stmt_paths)} statement file(s))")
+                produced_stmt_files.extend(stmt_paths)
+            elif cache_path.exists() or prov_path.exists():
+                print(f"  [Decade cache incomplete/corrupted for {decade}-{end_yr}; rebuilding]")
 
-        if not resumed_ok:
+        if verified is None:
             dec_stmt_files: list[Path] = []
+            # When rebuilding an incomplete decade on resume, let fetch_range_recursive use any VERIFIED
+            # complete subchunk caches (skipping corrupted/missing subchunks cleanly).
             df_dec = fetch_range_recursive(
                 decade,
                 end_yr,
                 min_sitelinks=min_sitelinks,
-                force=force or not resume,
+                force=force,
                 include_precision=include_precision,
                 statement_archive_dir=run_stmt_dir,
                 subchunk_dir=run_sub_dir,
                 produced_stmt_files=dec_stmt_files,
             )
             unique_dec_stmts = list(dict.fromkeys(dec_stmt_files))
-            expected_stmt_rows = sum(len(pd.read_csv(p)) for p in unique_dec_stmts if p.exists())
+            stmt_entries = []
+            expected_stmt_rows = 0
+            for sp in unique_dec_stmts:
+                if not sp.exists():
+                    raise RuntimeError(f"Expected statement archive missing after fetch: {sp}")
+                n_r = len(pd.read_csv(sp))
+                expected_stmt_rows += n_r
+                stmt_entries.append({"name": sp.name, "n_rows": n_r, "sha256": _sha256_file(sp)})
+
+            _atomic_write_csv(df_dec, cache_path)
             prov_payload = {
                 "decade_start": decade,
                 "decade_end": end_yr,
                 "n_people": len(df_dec),
-                "statement_files": [p.name for p in unique_dec_stmts],
+                "people_sha256": _sha256_file(cache_path),
+                "statement_files": stmt_entries,
                 "expected_statement_rows": expected_stmt_rows,
             }
-            df_dec.to_csv(cache_path, index=False)
-            prov_path.write_text(json.dumps(prov_payload, indent=2), encoding="utf-8")
+            _atomic_write_text(prov_path, json.dumps(prov_payload, indent=2))
             produced_stmt_files.extend(unique_dec_stmts)
             print(f"  -> Saved cache to {cache_path}")
             time.sleep(2.0)
@@ -974,11 +1146,18 @@ def run_cohort_pull(
     if unique_stmt_files:
         all_stmts = pd.concat([pd.read_csv(p) for p in unique_stmt_files], ignore_index=True)
         stmt_combined_path = run_stmt_dir / f"wikidata_statements_combined_sl{min_sitelinks}{suffix}.csv"
-        all_stmts.to_csv(stmt_combined_path, index=False)
+        _atomic_write_csv(all_stmts, stmt_combined_path)
         print(f"Pre-deduplication statement archive saved to: {stmt_combined_path} ({len(all_stmts):,} rows)")
 
     combined_path = run_root / f"wikidata_combined_sl{min_sitelinks}{suffix}.csv"
-    combined.to_csv(combined_path, index=False)
+    _atomic_write_csv(combined, combined_path)
+    wave_meta["status"] = "completed"
+    wave_meta["completed_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    wave_meta["n_people"] = len(combined)
+    wave_meta["combined_sha256"] = _sha256_file(combined_path)
+    wave_meta["stmt_combined_sha256"] = _sha256_file(stmt_combined_path) if stmt_combined_path else None
+    _atomic_write_text(meta_path, json.dumps(wave_meta, indent=2))
+
     print(f"\nDone! Total unique individuals cached: {len(combined):,}")
     print(f"Isolated cohort wave file written to: {combined_path}")
     return {

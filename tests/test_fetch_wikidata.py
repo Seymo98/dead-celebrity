@@ -547,6 +547,217 @@ class TestFetchWikidataOffline(unittest.TestCase):
         self.assertTrue(pd.Timestamp(df_prec_a.iloc[0]["dod"][:10]) <= cutoff)
         self.assertTrue(pd.Timestamp(df_prec_b.iloc[0]["dod"][:10]) <= cutoff)
 
+    def test_partial_child_cache_and_missing_child_statement_recovery(self) -> None:
+        def stmt_row(qid: str, dob: str, stmt_id: str, prec: str = "11") -> dict[str, str]:
+            return {
+                "person": f"http://www.wikidata.org/entity/{qid}",
+                "dobStmt": stmt_id,
+                "dob": dob,
+                "dobRaw": dob,
+                "dobValueKind": "time",
+                "dobPrecision": prec,
+                "dobCalendar": "Q1985727",
+                "dodStmt": "",
+                "dod": "",
+                "dodRaw": "",
+                "dodValueKind": "",
+                "dodPrecision": "",
+                "dodCalendar": "",
+                "sitelinks": "40",
+            }
+
+        rows_50_54 = [
+            stmt_row("Q1", "1951-01-01T00:00:00Z", "s1a", "9"),
+            stmt_row("Q1", "1951-05-01T00:00:00Z", "s1b", "11"),
+            stmt_row("Q2", "1952-03-04T00:00:00Z", "s2a", "11"),
+            stmt_row("Q3", "1954-07-08T00:00:00Z", "s3a", "11"),
+        ]
+        rows_55_59 = [
+            stmt_row("Q4", "1955-02-02T00:00:00Z", "s4a", "11"),
+            stmt_row("Q4", "1956-02-02T00:00:00Z", "s4b", "9"),
+            stmt_row("Q5", "1957-08-09T00:00:00Z", "s5a", "11"),
+            stmt_row("Q6", "1959-11-12T00:00:00Z", "s6a", "11"),
+        ]
+        rows_60_69 = [stmt_row("Q7", "1962-04-05T00:00:00Z", "s7a", "11")]
+
+        def make_side_effect(fail_1960s: bool):
+            def _fn(q, **kw):
+                if '1950-01-01T00:00:00Z' in q and '1960-01-01T00:00:00Z' in q:
+                    raise fw.QueryTimeoutError("Forced 1950s timeout")
+                if '1950-01-01T00:00:00Z' in q and '1955-01-01T00:00:00Z' in q:
+                    return pd.DataFrame(rows_50_54)
+                if '1955-01-01T00:00:00Z' in q and '1960-01-01T00:00:00Z' in q:
+                    return pd.DataFrame(rows_55_59)
+                if fail_1960s:
+                    raise RuntimeError("Simulated mid-run failure on 1960s")
+                return pd.DataFrame(rows_60_69)
+            return _fn
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "waves"
+
+            # Baseline uninterrupted pull for exact QID and per-QID statement count reference
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(False)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                res_base = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1960,
+                    min_sitelinks=25,
+                    include_precision=True,
+                    output_root=root,
+                    wave_label="baseline",
+                )
+            base_people = sorted(pd.read_csv(res_base["combined_path"])["id"].tolist())
+            base_stmt_counts = pd.read_csv(res_base["stmt_combined_path"]).groupby("id").size().to_dict()
+
+            # Scenario A: truncated child people CSV (1 row) before interrupted 1960s
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(True)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                with self.assertRaises(RuntimeError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1960,
+                        min_sitelinks=25,
+                        include_precision=True,
+                        output_root=root,
+                        wave_label="trunc_child",
+                    )
+            w_raw = root / "trunc_child" / "raw"
+            child_50_54 = w_raw / "subchunks" / "wikidata_birth_1950_1954_sl25_prec.csv"
+            # Simulate interrupted partial write of child CSV AND unfinalized decade cache
+            pd.read_csv(child_50_54).iloc[:1].to_csv(child_50_54, index=False)
+            (w_raw / "wikidata_birth_1950_1959_sl25_prec.provenance.json").unlink()
+
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(False)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                res_a = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1960,
+                    min_sitelinks=25,
+                    include_precision=True,
+                    output_root=root,
+                    wave_label="trunc_child",
+                    resume=True,
+                )
+            self.assertEqual(sorted(pd.read_csv(res_a["combined_path"])["id"].tolist()), base_people)
+            st_a = pd.read_csv(res_a["stmt_combined_path"])
+            self.assertEqual(len(st_a), 9)
+            self.assertEqual(st_a.groupby("id").size().to_dict(), base_stmt_counts)
+
+            # Scenario B: missing child statement file while parent 1950s times out again on resume
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(True)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                with self.assertRaises(RuntimeError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1960,
+                        min_sitelinks=25,
+                        include_precision=True,
+                        output_root=root,
+                        wave_label="missing_stmt",
+                    )
+            wb_raw = root / "missing_stmt" / "raw"
+            stmt_55_59 = wb_raw / "statements" / "wikidata_statements_1955_1959_sl25_prec.csv"
+            stmt_55_59.rename(stmt_55_59.with_suffix(".csv.bak"))
+            # Leave decade provenance intact: _load_verified_decade must detect the missing child
+            # statement file, force rebuild of the decade, and _load_verified_subchunk must re-fetch 1955-59.
+
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=make_side_effect(False)), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                res_b = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1960,
+                    min_sitelinks=25,
+                    include_precision=True,
+                    output_root=root,
+                    wave_label="missing_stmt",
+                    resume=True,
+                )
+            self.assertEqual(sorted(pd.read_csv(res_b["combined_path"])["id"].tolist()), base_people)
+            st_b = pd.read_csv(res_b["stmt_combined_path"])
+            self.assertEqual(len(st_b), 9)
+            self.assertEqual(st_b.groupby("id").size().to_dict(), base_stmt_counts)
+
+    def test_resume_requires_existing_wave_matching_settings_and_preserves_completed_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "waves"
+            calls = []
+
+            def mock_two_decades(q, **kw):
+                calls.append(q)
+                if '1950-01-01T00:00:00Z' in q:
+                    return pd.DataFrame([
+                        {"person": "http://www.wikidata.org/entity/Q1", "dob": "1951-01-01T00:00:00Z", "dod": "", "sitelinks": "30"},
+                        {"person": "http://www.wikidata.org/entity/Q1", "dob": "1952-02-02T00:00:00Z", "dod": "", "sitelinks": "30"},
+                    ])
+                return pd.DataFrame([
+                    {"person": "http://www.wikidata.org/entity/Q2", "dob": "1963-03-03T00:00:00Z", "dod": "", "sitelinks": "35"},
+                ])
+
+            # 1. Unknown wave label with resume=True issues 0 queries and creates NO directory
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=mock_two_decades):
+                with self.assertRaises(FileNotFoundError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1960,
+                        min_sitelinks=25,
+                        output_root=root,
+                        wave_label="unknown_wave",
+                        resume=True,
+                    )
+            self.assertEqual(len(calls), 0)
+            self.assertFalse((root / "unknown_wave").exists())
+
+            # 2. Complete a two-decade wave (2 people, 3 statements)
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=mock_two_decades), mock.patch.object(
+                fw.time, "sleep", return_value=None
+            ):
+                res = fw.run_cohort_pull(
+                    start_decade=1950,
+                    end_decade=1960,
+                    min_sitelinks=25,
+                    output_root=root,
+                    wave_label="completed_wave",
+                )
+            comb_sha = sha256_bytes(res["combined_path"])
+            stmt_sha = sha256_bytes(res["stmt_combined_path"])
+            calls.clear()
+
+            # 3. Attempt resume with shorter range (1950-1950 instead of 1950-1960) -> rejected, 0 queries, hashes intact
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=mock_two_decades):
+                with self.assertRaises(ValueError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1950,
+                        min_sitelinks=25,
+                        output_root=root,
+                        wave_label="completed_wave",
+                        resume=True,
+                    )
+            self.assertEqual(len(calls), 0)
+            self.assertEqual(sha256_bytes(res["combined_path"]), comb_sha)
+            self.assertEqual(sha256_bytes(res["stmt_combined_path"]), stmt_sha)
+
+            # 4. Attempt resume with identical settings on already-completed wave -> rejected, hashes intact
+            with mock.patch.object(fw, "execute_sparql_csv", side_effect=mock_two_decades):
+                with self.assertRaises(RuntimeError):
+                    fw.run_cohort_pull(
+                        start_decade=1950,
+                        end_decade=1960,
+                        min_sitelinks=25,
+                        output_root=root,
+                        wave_label="completed_wave",
+                        resume=True,
+                    )
+            self.assertEqual(len(calls), 0)
+            self.assertEqual(sha256_bytes(res["combined_path"]), comb_sha)
+            self.assertEqual(sha256_bytes(res["stmt_combined_path"]), stmt_sha)
+
     def test_canonical_frozen_extract_unchanged(self) -> None:
         if CANONICAL_CSV.exists():
             self.assertEqual(sha256_bytes(CANONICAL_CSV), EXPECTED_CANONICAL_SHA256)
