@@ -999,6 +999,41 @@ def simulate_weighted_2026_check(
     }
 
 
+def simulate_unweighted_2026_check(
+    fit_res: dict[str, Any],
+    n_sims: int = 100_000,
+    seed: int = SEED,
+) -> dict[str, Any]:
+    """
+    Gamma-Poisson (NB2) / Poisson Monte Carlo cross-check of the unweighted primary count forecast
+    with parameter uncertainty sigma_logE and floored annual dispersion phi.
+    """
+    rng = np.random.default_rng(seed)
+    E = float(fit_res["exp"])
+    se_log = float(fit_res["se_logE"])
+    phi = max(1.0, float(fit_res["phi"]))
+    O = float(fit_res["obs"])
+    mu = E * np.exp(rng.normal(0.0, se_log, size=n_sims) - 0.5 * (se_log**2))
+    if phi > 1.0001:
+        r_nb = mu / (phi - 1.0)
+        p_nb = 1.0 / phi
+        sims = rng.negative_binomial(r_nb, p_nb)
+    else:
+        sims = rng.poisson(mu)
+    pu = float(np.mean(sims >= O))
+    pl = float(np.mean(sims <= O))
+    return {
+        "n_sims": n_sims,
+        "seed": seed,
+        "phi_used": phi,
+        "sim_mean": float(np.mean(sims)),
+        "sim_sd": float(np.std(sims, ddof=1)),
+        "sim_pi95_lo": float(np.quantile(sims, 0.025)),
+        "sim_pi95_hi": float(np.quantile(sims, 0.975)),
+        "sim_p_two": float(min(1.0, 2.0 * min(pu, pl))),
+    }
+
+
 def exact_death_date_composition(
     frame: pd.DataFrame,
     years: list[int],
@@ -1592,24 +1627,35 @@ def main() -> None:
     prim_keys = ["overall_18_99", "fame_raw_18_99", "age_18_64", "age_65_99"]
     t26_df["p_holm_4"] = np.nan
     t26_df.loc[prim_keys, "p_holm_4"] = holm(t26_df.loc[prim_keys, "p_two"].values)
-    t26_df["q_bh_table"] = bh(t26_df["p_two"].values)
+    t26_df["q_bh_table"] = np.nan
+    t26_df["p_bonferroni_wwii_9y"] = np.nan
+    t26_df["is_duplicate_contrast"] = False
     t26_df = t26_df.reset_index()
     t26_df["category"] = np.where(t26_df["is_primary_4"], "primary_holm4", "secondary_strata")
 
     # Add sensitivity rows to primary/strata summary table
     sens_extra = []
 
-    def add_sens_row(cat: str, key: str, label_s: str, res: dict[str, Any]) -> None:
+    def add_sens_row(
+        cat: str,
+        key: str,
+        label_s: str,
+        res: dict[str, Any],
+        is_duplicate: bool = False,
+        p_bonf_wwii: float = np.nan,
+    ) -> None:
         r = {k: v for k, v in res.items() if k not in ("rate", "cov_alpha", "alpha", "groups")}
         r["key"] = key
         r["analysis"] = label_s
         r["is_primary_4"] = False
         r["p_holm_4"] = np.nan
         r["q_bh_table"] = np.nan
+        r["p_bonferroni_wwii_9y"] = p_bonf_wwii
+        r["is_duplicate_contrast"] = is_duplicate
         r["category"] = cat
         sens_extra.append(r)
 
-    # Threshold sensitivities >= thr
+    # Threshold sensitivities >= thr (note >=35 repeats tier_35p and >=100 repeats tier_100p)
     for thr in (30, 35, 40, 50, 75, 100):
         Dm_t, Pm_t = tier_mats(SL >= thr)
         r_thr = fit_quasi_poisson(Dm_t, Pm_t, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), trend="flat")
@@ -1620,9 +1666,16 @@ def main() -> None:
                 "n_bands_used": r_thr["n_bands_used"],
                 "merged_bands_used": r_thr["merged_bands_used"],
             }
-        add_sens_row("threshold_sensitivity", f"thr_ge_{thr}", f"Threshold raised >= {thr} sitelinks (18-99)", r_thr)
+        is_dup = thr in (35, 100)
+        add_sens_row(
+            "threshold_sensitivity",
+            f"thr_ge_{thr}",
+            f"Threshold raised >= {thr} sitelinks (18-99)",
+            r_thr,
+            is_duplicate=is_dup,
+        )
 
-    # 1 January projected-exposure check (2000-2026)
+    # 1 January projected-exposure check (2000-2026) exported in full; 2026 point comparison leaves unsupported realized-PY CI fields blank
     jan1_rows = []
     who_2026_res = fit_quasi_poisson(D18, P18, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), trend="flat")
     for T in targets_all:
@@ -1640,30 +1693,107 @@ def main() -> None:
             }
         )
     jan1_df = pd.DataFrame(jan1_rows)
+    jan1_df.to_csv(OUT_DIR / "v2_jan1_projected_history_2000_2026.csv", index=False)
     jan1_26 = jan1_df.loc[jan1_df["year"] == 2026].iloc[0]
+    jan1_point_row = {
+        "year": 2026,
+        "reference_years": who_2026_res["reference_years"],
+        "n_ref": who_2026_res["n_ref"],
+        "obs": float(who_2026_res["obs"]),
+        "exp": float(jan1_26["exp_jan1_proj"]),
+        "smr": float(who_2026_res["obs"] / jan1_26["exp_jan1_proj"]),
+        "smr_lo": np.nan,
+        "smr_hi": np.nan,
+        "smr_lo90": np.nan,
+        "smr_hi90": np.nan,
+        "pi_lo": np.nan,
+        "pi_hi": np.nan,
+        "z": np.nan,
+        "p_two": np.nan,
+        "phi_raw": np.nan,
+        "phi": np.nan,
+        "df": np.nan,
+        "sd_pred": np.nan,
+        "v_log": np.nan,
+        "se_logE": np.nan,
+        "se_log_smr": np.nan,
+        "mde80_nominal_pct": np.nan,
+        "mde80_holm_pct": np.nan,
+        "lpd": np.nan,
+        "crps": np.nan,
+        "covered_95": np.nan,
+        "n_orig_bands": who_2026_res["n_orig_bands"],
+        "n_bands_used": who_2026_res["n_bands_used"],
+        "bands_were_merged": who_2026_res["bands_were_merged"],
+        "merged_bands_used": who_2026_res["merged_bands_used"],
+        "py": float(jan1_26["py_if_all_survive"]),
+        "trend_pct_per_year": np.nan,
+    }
     add_sens_row(
-        "estimand_sensitivity",
+        "point_estimate_comparison",
         "jan1_projected_2026",
-        f"1 Jan projected-exposure forecast (exp={jan1_26['exp_jan1_proj']:.2f}, diff={jan1_26['diff_pct']:+.2f}%)",
-        {**who_2026_res, "exp": float(jan1_26["exp_jan1_proj"]), "smr": float(who_2026_res["obs"] / jan1_26["exp_jan1_proj"])},
+        f"1 Jan projected-exposure point comparison (exp={jan1_26['exp_jan1_proj']:.2f}, diff={jan1_26['diff_pct']:+.2f}%; annual series in v2_jan1_projected_history_2000_2026.csv)",
+        jan1_point_row,
     )
 
-    # Common age support, 100+, 344-day leap year, full-year rate, No Jan-1, and 73-QID union conflict checks
+    # Common age support (true 18-89 from 1970 and true 18-90 including age 90 from 1971), 100+, 344-day, full-year, No Jan-1, 73-QID
     E_100p = np.append(E18, 150)
     D_inc100, P_inc100 = to_bands(PD, DE, E_100p)
     r_inc100 = fit_quasi_poisson(D_inc100, P_inc100, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), all_labels=band_labels_from_edges(E_100p))
     add_sens_row("cohort_sensitivity", "include_100plus", "Include ages 100+ (18-149)", r_inc100)
 
-    r_cs_1970 = fit_quasi_poisson(D18, P18, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), bands=band_indices(18, 90))
-    r_cs_1971 = fit_quasi_poisson(D18, P18, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), bands=band_indices(18, 91))
-    add_sens_row("cohort_sensitivity", "common_support_18_89", "Common-support ages 18-89 (full from 1970)", r_cs_1970)
-    add_sens_row("cohort_sensitivity", "common_support_18_90", "Common-support ages 18-90 (full from 1971)", r_cs_1971)
+    E_18_89 = np.array([18, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90])
+    D_cs_89, P_cs_89 = to_bands(PD, DE, E_18_89)
+    E_18_90 = np.array([18, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 91])
+    D_cs_90, P_cs_90 = to_bands(PD, DE, E_18_90)
+    r_cs_1970 = fit_quasi_poisson(D_cs_89, P_cs_89, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), all_labels=band_labels_from_edges(E_18_89))
+    r_cs_1971 = fit_quasi_poisson(D_cs_90, P_cs_90, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS), all_labels=band_labels_from_edges(E_18_90))
+    add_sens_row("cohort_sensitivity", "common_support_18_89", "Common-support ages 18-89 (complete 1970-2026)", r_cs_1970)
+    add_sens_row("cohort_sensitivity", "common_support_18_90", "Common-support ages 18-90 (complete 1971-2026; includes single age 90)", r_cs_1971)
+
+    # Export full historical tables for common-support 18-89 (1970-2026) and 18-90 (1971-2026)
+    cs_hist_rows = []
+    for cs_name, start_y, Dm_cs, Pm_cs, cs_edges in [
+        ("common_support_18_89", 1970, D_cs_89, P_cs_89, E_18_89),
+        ("common_support_18_90", 1971, D_cs_90, P_cs_90, E_18_90),
+    ]:
+        cs_labs = band_labels_from_edges(cs_edges)
+        for yi, Y in enumerate(YEARS):
+            yi_int = int(Y)
+            if yi_int < start_y:
+                continue
+            d_cnt = int(Dm_cs[yi].sum())
+            py_val = float(Pm_cs[yi].sum())
+            rec_cs = {
+                "age_range": cs_name,
+                "year": yi_int,
+                "deaths": d_cnt,
+                "person_years": py_val,
+                "crude_rate_per_1000py": float(1000.0 * d_cnt / py_val),
+                "who_exp": np.nan,
+                "who_smr": np.nan,
+                "who_p_two": np.nan,
+                "who_pi95_lo": np.nan,
+                "who_pi95_hi": np.nan,
+            }
+            if yi_int >= 2000:
+                rcs = fit_quasi_poisson(Dm_cs, Pm_cs, yi_int, ten_eligible(yi_int, COVID_EMERGENCY_YEARS), all_labels=cs_labs)
+                rec_cs.update(
+                    {
+                        "who_exp": rcs["exp"],
+                        "who_smr": rcs["smr"],
+                        "who_p_two": rcs["p_two"],
+                        "who_pi95_lo": rcs["pi_lo"],
+                        "who_pi95_hi": rcs["pi_hi"],
+                    }
+                )
+            cs_hist_rows.append(rec_cs)
+    pd.DataFrame(cs_hist_rows).to_csv(OUT_DIR / "v2_common_support_history.csv", index=False)
 
     D_leap, P_leap = to_bands(*lexis(d, leap_drop_dec10=True), E18)
     add_sens_row("window_sensitivity", "leap_344_day", "Strict 344-day window (drops Dec 10 in leap years)", fit_quasi_poisson(D_leap, P_leap, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS)))
 
     D_fy, P_fy = to_bands(PD_full, DE_full, E18)
-    # Full calendar-year baseline applied to 2026 realised 1 Jan-10 Dec PY
     P_fy_2026 = P_fy.copy()
     P_fy_2026[-1] = P18[-1]
     D_fy_2026 = D_fy.copy()
@@ -1674,9 +1804,11 @@ def main() -> None:
     D_nj1, P_nj1 = tier_mats(~jan1_any)
     add_sens_row("date_precision_sensitivity", "no_jan1", "Exclude persons with 1-January birth or death date", fit_quasi_poisson(D_nj1, P_nj1, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS)))
 
-    # 73-QID union conflict sensitivity
+    # 73-QID union conflict sensitivity (both 2026 and full 2000-2026 historical comparisons)
     audit_csv_path = OUT_DIR / "qid_conflict_audit.csv"
     conflict_rows = []
+    conflict_hist_rows = []
+    frozen_hist_map: dict[int, tuple[float, float]] = {}
     for c_mode, c_label in [
         ("frozen", "73-QID conflict check: Frozen canonical (earlier dob)"),
         ("latest_dob", "73-QID conflict check: Latest dob"),
@@ -1684,11 +1816,31 @@ def main() -> None:
     ]:
         dfc = build_conflict_variant_df(d, audit_csv_path, c_mode)
         Dc, Pc = to_bands(*lexis(dfc), E18)
-        rc = fit_quasi_poisson(Dc, Pc, 2026, ten_eligible(2026, COVID_EMERGENCY_YEARS))
-        add_sens_row("qid_conflict_sensitivity", f"qid_conflict_{c_mode}", c_label, rc)
-        conflict_rows.append({"mode": c_mode, "obs_2026": rc["obs"], "exp_2026": rc["exp"], "smr_2026": rc["smr"], "p_two_2026": rc["p_two"]})
+        for T in targets_all:
+            rc = fit_quasi_poisson(Dc, Pc, T, ten_eligible(T, COVID_EMERGENCY_YEARS))
+            if c_mode == "frozen":
+                frozen_hist_map[T] = (rc["py"], rc["exp"])
+            f_py, f_exp = frozen_hist_map[T]
+            conflict_hist_rows.append(
+                {
+                    "mode": c_mode,
+                    "year": T,
+                    "obs": rc["obs"],
+                    "py": rc["py"],
+                    "exp": rc["exp"],
+                    "smr": rc["smr"],
+                    "p_two": rc["p_two"],
+                    "delta_py_vs_frozen": rc["py"] - f_py,
+                    "delta_exp_vs_frozen": rc["exp"] - f_exp,
+                }
+            )
+            if T == 2026:
+                add_sens_row("qid_conflict_sensitivity", f"qid_conflict_{c_mode}", c_label, rc)
+                conflict_rows.append({"mode": c_mode, "obs_2026": rc["obs"], "exp_2026": rc["exp"], "smr_2026": rc["smr"], "p_two_2026": rc["p_two"]})
+    conflict_hist_df = pd.DataFrame(conflict_hist_rows)
+    conflict_hist_df.to_csv(OUT_DIR / "v2_73qid_conflict_history_2000_2026.csv", index=False)
 
-    # Positive controls (2020 COVID-19 & WWII 1939-1947)
+    # Positive controls (2020 COVID-19 & WWII 1939-1947 with dedicated p_bonferroni_wwii_9y)
     for pc_label, pc_base, pc_trend, pc_bands in [
         ("2020 COVID control: 18-99 vs 2010-2019 flat", list(range(2010, 2020)), "flat", all_18_99),
         ("2020 COVID control: 65-99 vs 2010-2019 flat", list(range(2010, 2020)), "flat", band_indices(65, 100)),
@@ -1707,16 +1859,73 @@ def main() -> None:
         ww_res.append(rww)
     ww_pbonf = np.minimum(1.0, np.array([r["p_two"] for r in ww_res]) * len(ww_res))
     for rww, pb in zip(ww_res, ww_pbonf):
-        add_sens_row("positive_control_wwii", f"wwii_{rww['year']}", f"WWII control {rww['year']} (ages 15-44 vs 1925-38)", {**rww, "p_holm_4": float(pb)})
+        add_sens_row(
+            "positive_control_wwii",
+            f"wwii_{rww['year']}",
+            f"WWII control {rww['year']} (ages 15-44 vs 1925-38)",
+            rww,
+            p_bonf_wwii=float(pb),
+        )
 
     primary_and_strata_df = pd.concat([t26_df, pd.DataFrame(sens_extra)], ignore_index=True)
+    # Compute BH FDR strictly over non-duplicate secondary strata + unique threshold contrasts
+    bh_mask = (
+        primary_and_strata_df["category"].isin(["secondary_strata", "threshold_sensitivity"])
+        & (~primary_and_strata_df["is_duplicate_contrast"].fillna(False))
+    )
+    primary_and_strata_df.loc[bh_mask, "q_bh_table"] = bh(primary_and_strata_df.loc[bh_mask, "p_two"].values)
     primary_and_strata_df.to_csv(OUT_DIR / "v2_2026_primary_and_strata.csv", index=False)
 
-    # Annual 2000-2026 scan BH-FDR & Bonferroni
+    # 4-endpoint x 4-baseline precision table (WHO July, Consecutive 10y, Omit 2020-21, 15y log-linear)
+    prec_rows = []
+    prec_endpoints = [
+        ("overall_18_99", "Overall 18-99 (count)", D18, P18, all_18_99),
+        ("fame_raw_18_99", "Fame-weighted raw sitelinks 18-99", Dw_raw, Pw_raw, all_18_99),
+        ("age_18_64", "Premature 18-64 (count)", D18, P18, band_indices(18, 65)),
+        ("age_65_99", "Older 65-99 (count)", D18, P18, band_indices(65, 100)),
+    ]
+    prec_baselines = [
+        ("WHO July COVID-19 (primary)", ten_eligible(2026, COVID_EMERGENCY_YEARS), "flat"),
+        ("Ten consecutive years", ten_eligible(2026, ()), "flat"),
+        ("Omit 2020-2021 (10y)", ten_eligible(2026, SIM_OMIT_YEARS), "flat"),
+        ("15y log-linear", n_eligible(2026, 15, ()), "loglinear"),
+    ]
+    for ep_key, ep_lab, Dm_e, Pm_e, b_e in prec_endpoints:
+        for b_lab, b_yrs, b_tr in prec_baselines:
+            rp = fit_quasi_poisson(Dm_e, Pm_e, 2026, b_yrs, bands=b_e, trend=b_tr)
+            prec_rows.append(
+                {
+                    "endpoint_key": ep_key,
+                    "endpoint": ep_lab,
+                    "baseline": b_lab,
+                    "reference_years": rp["reference_years"],
+                    "obs": rp["obs"],
+                    "exp": rp["exp"],
+                    "smr": rp["smr"],
+                    "smr_lo95": rp["smr_lo"],
+                    "smr_hi95": rp["smr_hi"],
+                    "smr_lo90": rp["smr_lo90"],
+                    "smr_hi90": rp["smr_hi90"],
+                    "pi95_lo": rp["pi_lo"],
+                    "pi95_hi": rp["pi_hi"],
+                    "p_two": rp["p_two"],
+                    "phi_raw": rp["phi_raw"],
+                    "df": rp["df"],
+                    "mde80_nominal_pct": rp["mde80_nominal_pct"],
+                    "mde80_holm_pct": rp["mde80_holm_pct"],
+                }
+            )
+    precision_4x4_df = pd.DataFrame(prec_rows)
+    precision_4x4_df.to_csv(OUT_DIR / "v2_precision_matrix_4x4.csv", index=False)
+
+    # Annual 2000-2026 scan BH-FDR & Bonferroni + 2000-2025 residual autocorrelation diagnostics
     who_scan = rolling_by_rule["WHO July COVID-19 (primary)"].copy()
     who_scan["p_bonferroni_27"] = np.minimum(1.0, who_scan["p_two"].values * len(who_scan))
     who_scan["q_bh_27"] = bh(who_scan["p_two"].values)
     who_scan.to_csv(OUT_DIR / "v2_annual_scan_2000_2026_who_july.csv", index=False)
+    z_hist_who = who_scan.loc[who_scan["year"] <= 2025, "z"].values
+    who_resid_r1 = float(np.corrcoef(z_hist_who[:-1], z_hist_who[1:])[0, 1])
+    who_resid_dw = float(np.sum(np.diff(z_hist_who) ** 2) / np.sum(z_hist_who**2))
 
     # ---- C. Two Fame Questions, Seeded Simulation Check & Lag Diagnostics ----
     fame_rows = []
@@ -1785,7 +1994,8 @@ def main() -> None:
             "obs_2026": comp_summary["z_2026_log1p"],
             "exp_2026": comp_summary["hist_2000_2025_mean_z_log1p"],
             "p_two_2026": comp_summary["p_mc_50k_2026_log1p"],
-            "sim_p_two": comp_summary["p_analytic_2026_log1p"],
+            "mc_perm_50k_p_two": comp_summary["p_mc_50k_2026_log1p"],
+            "analytic_hypergeom_p_two": comp_summary["p_analytic_2026_log1p"],
         }
     )
 
@@ -1910,10 +2120,13 @@ def main() -> None:
     # ---- E. Charts & Summary JSON ----
     make_charts(pool_df, forecasts_df, t26_df, strata_hist_df, fame_primary_series, comp_summary)
 
-    # Power & combined shortfall allowance summary
+    # Power & combined shortfall allowance summary + unweighted count simulation check
     who_main = t26_df.loc[t26_df["key"] == "overall_18_99"].iloc[0]
+    unweighted_sim_check = simulate_unweighted_2026_check(who_2026_res, n_sims=100_000, seed=SEED)
     allow_comb = float((who_main["obs"] + max(miss_25_29, 0.0) + 7.0) / who_main["obs"])
     allow_25 = float((who_main["obs"] + 25.0) / who_main["obs"])
+    c_hist_ex73 = conflict_hist_df.loc[(conflict_hist_df["mode"] == "exclude_73") & (conflict_hist_df["year"] <= 2025)]
+    c_hist_lat = conflict_hist_df.loc[(conflict_hist_df["mode"] == "latest_dob") & (conflict_hist_df["year"] <= 2025)]
 
     summary_json = {
         "plan_commit_sha": "dc4283c87c4250764d8d65c15485b34e221f8853",
@@ -1927,12 +2140,29 @@ def main() -> None:
             "person_years": round(float(P18[-1].sum()), 4),
         },
         "primary_holm4_tests_2026": t26_df.loc[t26_df["is_primary_4"], ["key", "obs", "exp", "smr", "smr_lo", "smr_hi", "smr_lo90", "smr_hi90", "pi_lo", "pi_hi", "p_two", "p_holm_4", "phi_raw", "df", "mde80_nominal_pct", "mde80_holm_pct", "merged_bands_used"]].to_dict(orient="records"),
+        "precision_4x4_matrix": precision_4x4_df.to_dict(orient="records"),
         "check_1_sparse_merged_bands": merged_band_log,
         "check_2_pygam_verification": pygam_2026_verify,
         "check_3_raw_fame_simulation": raw_fame_sim_check,
+        "check_3_unweighted_count_simulation": unweighted_sim_check,
+        "who_july_2000_2025_residual_diagnostics": {
+            "residual_type": "standardized_z",
+            "lag1_autocorr": round(who_resid_r1, 4),
+            "durbin_watson": round(who_resid_dw, 4),
+        },
         "fame_composition_exact_death_date": comp_summary,
         "common_23y_scores_top": scores_df.loc[scores_df["eval_set"] == "23y_non_emergency (ex 2020-22)", ["rule", "mean_crps", "mae_deaths", "pi95_coverage_n", "exp_2026", "smr_2026", "p_2026"]].to_dict(orient="records"),
         "qid_73_conflict_sensitivity": conflict_rows,
+        "qid_73_conflict_2000_2025_ranges": {
+            "exclude_73_delta_py_min": round(float(c_hist_ex73["delta_py_vs_frozen"].min()), 4),
+            "exclude_73_delta_py_max": round(float(c_hist_ex73["delta_py_vs_frozen"].max()), 4),
+            "exclude_73_delta_exp_min": round(float(c_hist_ex73["delta_exp_vs_frozen"].min()), 4),
+            "exclude_73_delta_exp_max": round(float(c_hist_ex73["delta_exp_vs_frozen"].max()), 4),
+            "latest_dob_delta_py_min": round(float(c_hist_lat["delta_py_vs_frozen"].min()), 4),
+            "latest_dob_delta_py_max": round(float(c_hist_lat["delta_py_vs_frozen"].max()), 4),
+            "latest_dob_delta_exp_min": round(float(c_hist_lat["delta_exp_vs_frozen"].min()), 4),
+            "latest_dob_delta_exp_max": round(float(c_hist_lat["delta_exp_vs_frozen"].max()), 4),
+        },
         "un_vintage_archive": UN_VINTAGE_ARCHIVE,
         "lag_matched_comparators": {
             "attained_18_99_2010_2025": {

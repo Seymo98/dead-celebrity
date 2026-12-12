@@ -7,6 +7,7 @@ into 5-year (or smaller) chunks on timeout, and local CSV caching.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import io
 import random
 import time
@@ -26,6 +27,8 @@ HEADERS = {
 DATA_DIR = Path("data")
 RAW_DIR = DATA_DIR / "raw"
 SUB_DIR = RAW_DIR / "subchunks"
+STMT_DIR = RAW_DIR / "statements"
+WAVE_DIR = Path("outputs/backfill_waves")
 
 
 class QueryTimeoutError(Exception):
@@ -55,32 +58,50 @@ SELECT ?person ?dob ?dod ?sitelinks WHERE {{
 }}
 """
     return f"""
-SELECT ?person ?dob ?dobPrecision ?dobCalendar ?dod ?dodPrecision ?dodCalendar ?sitelinks WHERE {{
+SELECT ?person ?dobStmt ?dob ?dobValueKind ?dobPrecision ?dobCalendar ?dodStmt ?dod ?dodValueKind ?dodPrecision ?dodCalendar ?sitelinks WHERE {{
   ?person wikibase:sitelinks ?sitelinks .
   hint:Prior hint:rangeSafe true .
   FILTER(?sitelinks >= {min_sitelinks})
   ?person wdt:P31 wd:Q5;
           p:P569 ?dobStmt .
-  ?dobStmt a wikibase:BestRank ;
-           psv:P569 ?dobNode .
-  ?dobNode wikibase:timeValue ?dob ;
-           wikibase:timePrecision ?dobPrecision ;
-           wikibase:timeCalendarModel ?dobCalendar .
+  ?dobStmt a wikibase:BestRank .
+  OPTIONAL {{ ?dobStmt ps:P569 ?dobRaw . }}
+  OPTIONAL {{
+    ?dobStmt psv:P569 ?dobNode .
+    ?dobNode wikibase:timeValue ?dob ;
+             wikibase:timePrecision ?dobPrecision ;
+             wikibase:timeCalendarModel ?dobCalendar .
+  }}
+  BIND(IF(BOUND(?dob), "time", IF(isBlank(?dobRaw), "somevalue", IF(BOUND(?dobRaw), "literal", "novalue"))) AS ?dobValueKind)
   hint:Prior hint:rangeSafe true .
-  FILTER(?dob >= "{start_iso}"^^xsd:dateTime && ?dob < "{end_iso}"^^xsd:dateTime)
+  FILTER(BOUND(?dob) && ?dob >= "{start_iso}"^^xsd:dateTime && ?dob < "{end_iso}"^^xsd:dateTime)
   OPTIONAL {{
     ?person p:P570 ?dodStmt .
-    ?dodStmt a wikibase:BestRank ;
-             psv:P570 ?dodNode .
-    ?dodNode wikibase:timeValue ?dod ;
-             wikibase:timePrecision ?dodPrecision ;
-             wikibase:timeCalendarModel ?dodCalendar .
+    ?dodStmt a wikibase:BestRank .
+    OPTIONAL {{ ?dodStmt ps:P570 ?dodRaw . }}
+    OPTIONAL {{
+      ?dodStmt psv:P570 ?dodNode .
+      ?dodNode wikibase:timeValue ?dod ;
+               wikibase:timePrecision ?dodPrecision ;
+               wikibase:timeCalendarModel ?dodCalendar .
+    }}
+    BIND(IF(BOUND(?dod), "time", IF(isBlank(?dodRaw), "somevalue", IF(BOUND(?dodRaw), "literal", "novalue"))) AS ?dodValueKind)
   }}
 }}
 """
 
 
-def parse_csv_response(text: str, include_precision: bool = False) -> pd.DataFrame:
+PREC_HEADER = (
+    "person,dobStmt,dob,dobValueKind,dobPrecision,dobCalendar,"
+    "dodStmt,dod,dodValueKind,dodPrecision,dodCalendar,sitelinks"
+)
+
+
+def parse_csv_response(
+    text: str,
+    include_precision: bool = False,
+    allow_optional_cols: bool = False,
+) -> pd.DataFrame:
     """Validate and parse SPARQL text/csv response, raising QueryTimeoutError on truncation."""
     if not text or not text.strip():
         raise QueryTimeoutError("Empty response body from Wikidata")
@@ -92,24 +113,32 @@ def parse_csv_response(text: str, include_precision: bool = False) -> pd.DataFra
     if not text.endswith("\n"):
         raise QueryTimeoutError(f"Truncated CSV stream (no trailing newline): {text[-200:]!r}")
 
-    expected_header = (
-        "person,dob,dobPrecision,dobCalendar,dod,dodPrecision,dodCalendar,sitelinks"
-        if include_precision
-        else "person,dob,dod,sitelinks"
-    )
-    expected_cols = 8 if include_precision else 4
     lines = text.splitlines()
-    if not lines or lines[0].strip() != expected_header:
-        raise RuntimeError(f"Unexpected CSV header: {lines[0] if lines else 'EMPTY'}")
+    header = lines[0].strip() if lines else "EMPTY"
+    if allow_optional_cols:
+        header_cols = [c.strip() for c in header.split(",")] if header != "EMPTY" else []
+        if "person" not in header_cols:
+            raise RuntimeError(f"Unexpected CSV header: {header}")
+        expected_cols = len(header_cols)
+    else:
+        expected_header = PREC_HEADER if include_precision else "person,dob,dod,sitelinks"
+        expected_cols = 12 if include_precision else 4
+        if header != expected_header:
+            raise RuntimeError(f"Unexpected CSV header: {header}")
 
     if len(lines) > 1:
         last_parts = lines[-1].split(",")
         if len(last_parts) != expected_cols:
             raise QueryTimeoutError(f"Truncated final CSV row: {lines[-1]!r}")
-        try:
-            int(last_parts[-1].strip())
-        except ValueError as exc:
-            raise QueryTimeoutError(f"Invalid final sitelinks in CSV row: {lines[-1]!r}") from exc
+        last_val = last_parts[-1].strip()
+        if last_val != "" or not allow_optional_cols:
+            if last_val == "" and allow_optional_cols:
+                pass
+            else:
+                try:
+                    int(last_val)
+                except ValueError as exc:
+                    raise QueryTimeoutError(f"Invalid final sitelinks in CSV row: {lines[-1]!r}") from exc
 
     raw_df = pd.read_csv(io.StringIO(text), dtype=str)
     return raw_df
@@ -121,6 +150,7 @@ def execute_sparql_csv(
     base_delay: float = 3.0,
     timeout_sec: int = 65,
     include_precision: bool = False,
+    allow_optional_cols: bool = False,
 ) -> pd.DataFrame:
     """Execute a SPARQL query returning CSV with exponential backoff on 429/5xx."""
     for attempt in range(max_retries):
@@ -133,7 +163,11 @@ def execute_sparql_csv(
             )
             if resp.status_code == 200:
                 try:
-                    return parse_csv_response(resp.text, include_precision=include_precision)
+                    return parse_csv_response(
+                        resp.text,
+                        include_precision=include_precision,
+                        allow_optional_cols=allow_optional_cols,
+                    )
                 except QueryTimeoutError:
                     if attempt >= 1:
                         raise
@@ -204,10 +238,129 @@ def parse_iso_date(val: Optional[str]) -> tuple[Optional[int], Optional[int], Op
         return None, None, None
 
 
+def extract_statement_records(raw_df: pd.DataFrame, query_utc: Optional[str] = None) -> pd.DataFrame:
+    """
+    Normalize raw SPARQL CSV rows into an un-deduplicated statement-level table preserving
+    conflicting statements, statement identifiers, value kinds, precision, calendar model,
+    and query timestamp.
+    """
+    ts = query_utc or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if raw_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "id",
+                "dob_statement_id",
+                "dob",
+                "dob_value_kind",
+                "dob_precision",
+                "dob_calendar",
+                "birth_year",
+                "birth_month",
+                "birth_day",
+                "dod_statement_id",
+                "dod",
+                "dod_value_kind",
+                "dod_precision",
+                "dod_calendar",
+                "death_year",
+                "death_month",
+                "death_day",
+                "sitelinks",
+                "query_utc",
+            ]
+        )
+
+    rows = []
+    for row in raw_df.itertuples(index=False):
+        qid = str(row.person).rsplit("/", 1)[-1]
+        dob_raw = getattr(row, "dob", None)
+        dod_raw = getattr(row, "dod", None)
+        dob_str = str(dob_raw) if pd.notna(dob_raw) and str(dob_raw).strip() != "" else None
+        dod_str = str(dod_raw) if pd.notna(dod_raw) and str(dod_raw).strip() != "" else None
+        b_yr, b_mo, b_dy = parse_iso_date(dob_str)
+        d_yr, d_mo, d_dy = parse_iso_date(dod_str)
+        sl_raw = getattr(row, "sitelinks", None)
+        sl_val = int(float(sl_raw)) if pd.notna(sl_raw) and str(sl_raw).strip() != "" else np.nan
+
+        dob_stmt = getattr(row, "dobStmt", None)
+        dod_stmt = getattr(row, "dodStmt", None)
+        dob_vk = getattr(row, "dobValueKind", None)
+        dod_vk = getattr(row, "dodValueKind", None)
+        dob_p = getattr(row, "dobPrecision", None)
+        dod_p = getattr(row, "dodPrecision", None)
+        dob_c = getattr(row, "dobCalendar", None)
+        dod_c = getattr(row, "dodCalendar", None)
+
+        rows.append(
+            {
+                "id": qid,
+                "dob_statement_id": str(dob_stmt).rsplit("/", 1)[-1] if pd.notna(dob_stmt) and str(dob_stmt).strip() else None,
+                "dob": dob_str,
+                "dob_value_kind": str(dob_vk) if pd.notna(dob_vk) and str(dob_vk).strip() else ("time" if b_yr is not None else None),
+                "dob_precision": int(float(dob_p)) if pd.notna(dob_p) and str(dob_p).strip() else np.nan,
+                "dob_calendar": str(dob_c).rsplit("/", 1)[-1] if pd.notna(dob_c) and str(dob_c).strip() else None,
+                "birth_year": b_yr if b_yr is not None else np.nan,
+                "birth_month": b_mo if b_mo is not None else np.nan,
+                "birth_day": b_dy if b_dy is not None else np.nan,
+                "dod_statement_id": str(dod_stmt).rsplit("/", 1)[-1] if pd.notna(dod_stmt) and str(dod_stmt).strip() else None,
+                "dod": dod_str,
+                "dod_value_kind": (
+                    str(dod_vk)
+                    if pd.notna(dod_vk) and str(dod_vk).strip()
+                    else ("somevalue" if dod_str and ("genid" in dod_str or ".well-known" in dod_str) else ("time" if d_yr is not None else None))
+                ),
+                "dod_precision": int(float(dod_p)) if pd.notna(dod_p) and str(dod_p).strip() else np.nan,
+                "dod_calendar": str(dod_c).rsplit("/", 1)[-1] if pd.notna(dod_c) and str(dod_c).strip() else None,
+                "death_year": d_yr if d_yr is not None else np.nan,
+                "death_month": d_mo if d_mo is not None else np.nan,
+                "death_day": d_dy if d_dy is not None else np.nan,
+                "sitelinks": sl_val,
+                "query_utc": ts,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def clean_raw_df(raw_df: pd.DataFrame) -> pd.DataFrame:
-    """Normalize and deduplicate raw SPARQL CSV DataFrame."""
-    has_prec = "dobPrecision" in raw_df.columns
-    cols = [
+    """Normalize and deduplicate raw SPARQL CSV DataFrame into a person-level table."""
+    has_prec = ("dobPrecision" in raw_df.columns) or ("dobValueKind" in raw_df.columns)
+    stmt_df = extract_statement_records(raw_df)
+    if stmt_df.empty:
+        base_cols = [
+            "id",
+            "dob",
+            "birth_year",
+            "birth_month",
+            "birth_day",
+            "dod",
+            "death_year",
+            "death_month",
+            "death_day",
+            "sitelinks",
+        ]
+        if has_prec:
+            base_cols.extend(["dob_precision", "dob_calendar", "dod_precision", "dod_calendar", "dod_value_kind"])
+        return pd.DataFrame(columns=base_cols)
+
+    df = stmt_df.loc[stmt_df["birth_year"].notna()].copy()
+    if df.empty:
+        return df
+
+    df["birth_year"] = df["birth_year"].astype(int)
+    df["birth_month"] = df["birth_month"].astype(int)
+    df["birth_day"] = df["birth_day"].astype(int)
+    if df["sitelinks"].notna().all():
+        df["sitelinks"] = df["sitelinks"].astype(int)
+
+    df["_dod_is_jan1"] = ((df["death_month"] == 1) & (df["death_day"] == 1)).astype(int)
+    sort_cols = ["id", "_dod_is_jan1", "death_year", "dob"]
+    asc = [True, True, True, True]
+    if has_prec:
+        # Prefer higher date precision before falling back to Jan-1 tiebreak.
+        df["_prec_rank"] = -(df["dod_precision"].fillna(0) + df["dob_precision"].fillna(0))
+        sort_cols = ["id", "_prec_rank", "_dod_is_jan1", "death_year", "dob"]
+        asc = [True, True, True, True, True]
+    keep_cols = [
         "id",
         "dob",
         "birth_year",
@@ -220,59 +373,24 @@ def clean_raw_df(raw_df: pd.DataFrame) -> pd.DataFrame:
         "sitelinks",
     ]
     if has_prec:
-        cols.extend(["dob_precision", "dob_calendar", "dod_precision", "dod_calendar"])
-    if raw_df.empty:
-        return pd.DataFrame(columns=cols)
-
-    rows = []
-    for row in raw_df.itertuples(index=False):
-        person_uri = str(row.person)
-        qid = person_uri.rsplit("/", 1)[-1]
-        dob_str = row.dob if pd.notna(row.dob) else None
-        dod_str = row.dod if pd.notna(row.dod) else None
-        b_yr, b_mo, b_dy = parse_iso_date(dob_str)
-        d_yr, d_mo, d_dy = parse_iso_date(dod_str)
-        if b_yr is None:
-            continue
-        item = {
-            "id": qid,
-            "dob": dob_str,
-            "birth_year": b_yr,
-            "birth_month": b_mo,
-            "birth_day": b_dy,
-            "dod": dod_str,
-            "death_year": d_yr if d_yr is not None else np.nan,
-            "death_month": d_mo if d_mo is not None else np.nan,
-            "death_day": d_dy if d_dy is not None else np.nan,
-            "sitelinks": int(row.sitelinks),
-        }
-        if has_prec:
-            dob_p = getattr(row, "dobPrecision", None)
-            dod_p = getattr(row, "dodPrecision", None)
-            dob_c = getattr(row, "dobCalendar", None)
-            dod_c = getattr(row, "dodCalendar", None)
-            item["dob_precision"] = int(dob_p) if pd.notna(dob_p) else np.nan
-            item["dob_calendar"] = str(dob_c).rsplit("/", 1)[-1] if pd.notna(dob_c) else None
-            item["dod_precision"] = int(dod_p) if pd.notna(dod_p) else np.nan
-            item["dod_calendar"] = str(dod_c).rsplit("/", 1)[-1] if pd.notna(dod_c) else None
-        rows.append(item)
-
-    if not rows:
-        return pd.DataFrame(columns=cols)
-
-    df = pd.DataFrame(rows)
-    df["_dod_is_jan1"] = ((df["death_month"] == 1) & (df["death_day"] == 1)).astype(int)
-    sort_cols = ["id", "_dod_is_jan1", "death_year", "dob"]
-    asc = [True, True, True, True]
-    if has_prec:
-        # Prefer higher date precision before falling back to Jan-1 tiebreak.
-        df["_prec_rank"] = -(df["dod_precision"].fillna(0) + df["dob_precision"].fillna(0))
-        sort_cols = ["id", "_prec_rank", "_dod_is_jan1", "death_year", "dob"]
-        asc = [True, True, True, True, True]
+        keep_cols.extend(
+            [
+                "dob_statement_id",
+                "dob_value_kind",
+                "dob_precision",
+                "dob_calendar",
+                "dod_statement_id",
+                "dod_value_kind",
+                "dod_precision",
+                "dod_calendar",
+                "query_utc",
+            ]
+        )
     df = (
         df.sort_values(by=sort_cols, ascending=asc, na_position="last")
         .drop(columns=[c for c in ["_dod_is_jan1", "_prec_rank"] if c in df.columns])
         .drop_duplicates(subset=["id"], keep="first")
+        .loc[:, keep_cols]
         .reset_index(drop=True)
     )
     return df
@@ -284,13 +402,17 @@ def fetch_range_recursive(
     min_sitelinks: int = 25,
     force: bool = False,
     include_precision: bool = False,
+    statement_archive_dir: Optional[Path] = None,
 ) -> pd.DataFrame:
     """
-    Fetch [start_year, end_year] with subchunk caching. If the query times out,
-    automatically split into 5-year chunks (and recursively smaller if needed).
+    Fetch [start_year, end_year] with subchunk caching and pre-deduplication statement
+    archival. If the query times out, splits into 5-year chunks (and smaller if needed).
     """
     suffix = "_prec" if include_precision else ""
     sub_cache = SUB_DIR / f"wikidata_birth_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.csv"
+    stmt_dir = statement_archive_dir or STMT_DIR
+    stmt_file = stmt_dir / f"wikidata_statements_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.csv"
+    raw_resp_file = stmt_dir / f"wikidata_raw_response_{start_year}_{end_year}_sl{min_sitelinks}{suffix}.csv"
     if sub_cache.exists() and not force:
         print(f"  Using cached subchunk {sub_cache}")
         return pd.read_csv(sub_cache)
@@ -300,9 +422,16 @@ def fetch_range_recursive(
     t0 = time.time()
     try:
         print(f"Fetching {start_year}-{end_year} (min_sitelinks={min_sitelinks}, precision={include_precision})...")
+        query_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         raw_df = execute_sparql_csv(query, include_precision=include_precision)
+        stmt_dir.mkdir(parents=True, exist_ok=True)
+        raw_df_stamped = raw_df.copy()
+        raw_df_stamped["query_utc"] = query_utc
+        raw_df_stamped.to_csv(raw_resp_file, index=False)
+        stmt_df = extract_statement_records(raw_df, query_utc=query_utc)
+        stmt_df.to_csv(stmt_file, index=False)
         df = clean_raw_df(raw_df)
-        print(f"  -> {len(df):,} unique people in {time.time() - t0:.1f}s")
+        print(f"  -> {len(df):,} unique people ({len(stmt_df):,} statements) in {time.time() - t0:.1f}s")
         if span < 10:
             SUB_DIR.mkdir(parents=True, exist_ok=True)
             df.to_csv(sub_cache, index=False)
@@ -314,14 +443,34 @@ def fetch_range_recursive(
             print(f"  -> Splitting {start_year}-{end_year} into {start_year}-{mid} and {mid + 1}-{end_year}")
             time.sleep(2.0)
             left = fetch_range_recursive(
-                start_year, mid, min_sitelinks, force=force, include_precision=include_precision
+                start_year,
+                mid,
+                min_sitelinks,
+                force=force,
+                include_precision=include_precision,
+                statement_archive_dir=stmt_dir,
             )
             time.sleep(2.0)
             right = fetch_range_recursive(
-                mid + 1, end_year, min_sitelinks, force=force, include_precision=include_precision
+                mid + 1,
+                end_year,
+                min_sitelinks,
+                force=force,
+                include_precision=include_precision,
+                statement_archive_dir=stmt_dir,
             )
             combined = pd.concat([left, right], ignore_index=True)
-            return combined.drop_duplicates(subset=["id"], keep="first").reset_index(drop=True)
+            sort_cols = ["id"]
+            if "death_year" in combined.columns and "dob" in combined.columns:
+                combined["_dod_is_jan1"] = ((combined.get("death_month") == 1) & (combined.get("death_day") == 1)).astype(int)
+                sort_cols = ["id", "_dod_is_jan1", "death_year", "dob"]
+            out_df = (
+                combined.sort_values(by=sort_cols, ascending=True, na_position="last")
+                .drop(columns=[c for c in ["_dod_is_jan1"] if c in combined.columns])
+                .drop_duplicates(subset=["id"], keep="first")
+                .reset_index(drop=True)
+            )
+            return out_df
         raise RuntimeError(f"Single-year query {start_year} timed out") from exc
 
 
@@ -406,15 +555,51 @@ def audit_raw_conflicts(min_sitelinks: int = 25, out_path: Path = Path("outputs/
     return summary
 
 
+def _adjudicate_live_dod(dods: list[str], redirects: list[str], returned: bool) -> tuple[Any, str, str]:
+    """Deterministically adjudicate multiple returned death dates for one QID."""
+    if not returned:
+        return np.nan, "", "missing_not_returned"
+    if redirects:
+        if not dods:
+            return np.nan, "", "redirected_without_dod"
+    clean_dods = sorted({str(d).strip() for d in dods if pd.notna(d) and str(d).strip() != ""})
+    if not clean_dods:
+        return np.nan, "", "redirected_no_dod" if redirects else "living_or_no_p570"
+
+    iso_cands = []
+    non_iso = []
+    for d_str in clean_dods:
+        yr, mo, dy = parse_iso_date(d_str)
+        if yr is not None:
+            is_jan1 = 1 if (mo == 1 and dy == 1) else 0
+            iso_cands.append((is_jan1, d_str))
+        else:
+            non_iso.append(d_str)
+
+    all_joined = ";".join(clean_dods)
+    if iso_cands:
+        iso_cands.sort(key=lambda t: (t[0], t[1]))
+        chosen = iso_cands[0][1]
+        if len(clean_dods) == 1:
+            status = "redirected_single_dod" if redirects else "single_dod"
+        else:
+            status = "conflict_resolved_non_jan1_earliest"
+        return chosen, all_joined, status
+    return non_iso[0], all_joined, "non_iso_or_somevalue"
+
+
 def write_backfill_manifest(
     min_sitelinks: int = 25,
     out_path: Path = Path("outputs/backfill_qid_manifest.csv"),
     execute_live: bool = False,
+    wave_dir: Path = WAVE_DIR,
+    wave_label: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    Create a deterministic follow-up manifest of all archived QIDs (for +3/+12 month
-    reporting-lag backfill checks). If execute_live=True, query Wikidata for current
-    dod/sitelinks on the frozen IDs and write a comparison column without modifying data/.
+    Create the frozen baseline follow-up manifest of all 41,297 archived QIDs at `out_path`.
+    When execute_live=True, query Wikidata for live dob/dod/sitelinks/redirect updates,
+    save raw returned statements + deterministic adjudicated comparisons to a separate
+    dated wave destination under `wave_dir` without overwriting the frozen manifest.
     """
     combined_path = DATA_DIR / f"wikidata_combined_sl{min_sitelinks}.csv"
     df = pd.read_csv(combined_path)
@@ -438,39 +623,95 @@ def write_backfill_manifest(
         }
     ).sort_values("id").reset_index(drop=True)
 
-    if execute_live:
-        live_rows = {}
-        qids = manifest["id"].tolist()
-        for start in range(0, len(qids), 400):
-            batch = qids[start : start + 400]
-            values = " ".join(f"wd:{q}" for q in batch)
-            q = f"""
-SELECT ?person ?dob ?dod ?sitelinks WHERE {{
+    if not execute_live:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest.to_csv(out_path, index=False)
+        print(
+            f"Backfill QID manifest saved to {out_path}: "
+            f"total={len(manifest):,}, eligible={int(manifest['in_eligible_cohort'].sum()):,}"
+        )
+        return manifest
+
+    if not out_path.exists():
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest.to_csv(out_path, index=False)
+
+    wave_ts = wave_label or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    wave_dir.mkdir(parents=True, exist_ok=True)
+    raw_frames = []
+    live_bucket: dict[str, dict[str, Any]] = {}
+    qids = manifest["id"].tolist()
+
+    for start in range(0, len(qids), 400):
+        batch = qids[start : start + 400]
+        values = " ".join(f"wd:{q}" for q in batch)
+        q = f"""
+SELECT ?person ?redirect ?dob ?dod ?sitelinks WHERE {{
   VALUES ?person {{ {values} }}
+  OPTIONAL {{ ?person owl:sameAs ?redirect . }}
   OPTIONAL {{ ?person wdt:P569 ?dob. }}
   OPTIONAL {{ ?person wdt:P570 ?dod. }}
   OPTIONAL {{ ?person wikibase:sitelinks ?sitelinks. }}
 }}
 """
-            res = execute_sparql_csv(q, include_precision=False)
-            for row in res.itertuples(index=False):
-                qid = str(row.person).rsplit("/", 1)[-1]
-                if qid not in live_rows:
-                    live_rows[qid] = {
-                        "live_dod": row.dod if pd.notna(row.dod) else np.nan,
-                        "live_sitelinks": int(row.sitelinks) if pd.notna(row.sitelinks) else np.nan,
-                    }
-            time.sleep(0.5)
-        manifest["live_dod"] = manifest["id"].map(lambda x: live_rows.get(x, {}).get("live_dod", np.nan))
-        manifest["live_sitelinks"] = manifest["id"].map(lambda x: live_rows.get(x, {}).get("live_sitelinks", np.nan))
+        res = execute_sparql_csv(q, include_precision=False, allow_optional_cols=True)
+        res_copy = res.copy()
+        res_copy["query_utc"] = wave_ts
+        raw_frames.append(res_copy)
+        for row in res.itertuples(index=False):
+            qid = str(row.person).rsplit("/", 1)[-1]
+            b = live_bucket.setdefault(
+                qid, {"dods": [], "dobs": [], "redirects": [], "sitelinks": []}
+            )
+            dod_val = getattr(row, "dod", None)
+            dob_val = getattr(row, "dob", None)
+            red_val = getattr(row, "redirect", None)
+            sl_val = getattr(row, "sitelinks", None)
+            if pd.notna(dod_val) and str(dod_val).strip():
+                b["dods"].append(str(dod_val).strip())
+            if pd.notna(dob_val) and str(dob_val).strip():
+                b["dobs"].append(str(dob_val).strip())
+            if pd.notna(red_val) and str(red_val).strip():
+                b["redirects"].append(str(red_val).rsplit("/", 1)[-1])
+            if pd.notna(sl_val) and str(sl_val).strip():
+                b["sitelinks"].append(int(float(sl_val)))
+        time.sleep(0.5)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest.to_csv(out_path, index=False)
+    raw_wave_path = wave_dir / f"backfill_wave_{wave_ts}_statements.csv"
+    if raw_frames:
+        pd.concat(raw_frames, ignore_index=True).to_csv(raw_wave_path, index=False)
+
+    wave_df = manifest.copy()
+    chosen_dods, all_dods, adj_statuses, redir_col, ret_col, sl_col, dob_all_col = [], [], [], [], [], [], []
+    for qid in wave_df["id"]:
+        returned = qid in live_bucket
+        b = live_bucket.get(qid, {"dods": [], "dobs": [], "redirects": [], "sitelinks": []})
+        red_list = sorted(set(b["redirects"]))
+        chosen_dod, joined_dods, status = _adjudicate_live_dod(b["dods"], red_list, returned)
+        chosen_dods.append(chosen_dod)
+        all_dods.append(joined_dods)
+        adj_statuses.append(status)
+        redir_col.append(";".join(red_list))
+        ret_col.append(returned)
+        sl_col.append(max(b["sitelinks"]) if b["sitelinks"] else np.nan)
+        dob_all_col.append(";".join(sorted(set(b["dobs"]))))
+
+    wave_df["wave_utc"] = wave_ts
+    wave_df["live_returned"] = ret_col
+    wave_df["live_redirect"] = redir_col
+    wave_df["live_dobs_all"] = dob_all_col
+    wave_df["live_dod"] = chosen_dods
+    wave_df["live_dods_all"] = all_dods
+    wave_df["live_dod_adjudication"] = adj_statuses
+    wave_df["live_sitelinks"] = sl_col
+
+    wave_out_path = wave_dir / f"backfill_wave_{wave_ts}.csv"
+    wave_df.to_csv(wave_out_path, index=False)
     print(
-        f"Backfill QID manifest saved to {out_path}: "
-        f"total={len(manifest):,}, eligible={int(manifest['in_eligible_cohort'].sum()):,}"
+        f"Live backfill wave archived separately to {wave_out_path} "
+        f"(raw statements: {raw_wave_path}; frozen manifest preserved at {out_path})"
     )
-    return manifest
+    return wave_df
 
 
 def main() -> None:
@@ -499,12 +740,22 @@ def main() -> None:
         action="store_true",
         help="With --backfill-qids, query Wikidata for live dod/sitelinks updates on frozen QIDs.",
     )
+    parser.add_argument(
+        "--wave-label",
+        type=str,
+        default=None,
+        help="Optional label for dated live backfill wave files under outputs/backfill_waves/.",
+    )
     args = parser.parse_args()
 
     if args.audit_conflicts:
         audit_raw_conflicts(min_sitelinks=args.min_sitelinks)
     if args.backfill_qids:
-        write_backfill_manifest(min_sitelinks=args.min_sitelinks, execute_live=args.execute_backfill)
+        write_backfill_manifest(
+            min_sitelinks=args.min_sitelinks,
+            execute_live=args.execute_backfill,
+            wave_label=args.wave_label,
+        )
     if args.audit_conflicts or args.backfill_qids:
         return
 
@@ -546,6 +797,14 @@ def main() -> None:
         .drop_duplicates(subset=["id"], keep="first")
         .reset_index(drop=True)
     )
+
+    stmt_files = sorted(STMT_DIR.glob(f"wikidata_statements_*_sl{args.min_sitelinks}{suffix}.csv"))
+    stmt_files = [p for p in stmt_files if "_combined_" not in p.name]
+    if stmt_files:
+        all_stmts = pd.concat([pd.read_csv(p) for p in stmt_files], ignore_index=True)
+        stmt_combined_path = STMT_DIR / f"wikidata_statements_combined_sl{args.min_sitelinks}{suffix}.csv"
+        all_stmts.to_csv(stmt_combined_path, index=False)
+        print(f"Pre-deduplication statement archive saved to: {stmt_combined_path} ({len(all_stmts):,} rows)")
 
     combined_path = DATA_DIR / f"wikidata_combined_sl{args.min_sitelinks}{suffix}.csv"
     combined.to_csv(combined_path, index=False)
