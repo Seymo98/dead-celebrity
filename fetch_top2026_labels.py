@@ -19,6 +19,7 @@ HEADERS = {
 
 def main() -> None:
     df = pd.read_csv(IN_PATH)
+    df = df.sort_values(by=["sitelinks", "id"], ascending=[False, True]).reset_index(drop=True)
     qids = df["id"].tolist()
     params = {
         "action": "wbgetentities",
@@ -54,7 +55,9 @@ def main() -> None:
     df["description"] = descs
     df.to_csv(OUT_PATH, index=False)
     print(f"Saved labeled top-50 2026 deaths to {OUT_PATH}")
-    print(df[["id", "name", "birth_year", "dod", "approx_age", "sitelinks", "description"]].head(25).to_string(index=False))
+    age_col = "attained_age" if "attained_age" in df.columns else "approx_age"
+    cols = [c for c in ["id", "name", "birth_year", "dod", age_col, "sitelinks", "description"] if c in df.columns]
+    print(df[cols].head(25).to_string(index=False))
 
 
 if __name__ == "__main__":

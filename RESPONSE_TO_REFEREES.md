@@ -6,7 +6,7 @@
 - **Referee #2 (Grok):** [`peer review/referee-2-review.md`](peer%20review/referee-2-review.md) — full-repo audit, penalized Poisson GAM (`~302.1`), 5-year bracket and `2000–2025` baseline checks.
 - **Blind Replication (Claude) & Synthesis:** [`peer review/claude-blind/REPORT.md`](peer%20review/claude-blind/REPORT.md), [`peer review/claude-blind/celebrity_mortality_2026.py`](peer%20review/claude-blind/celebrity_mortality_2026.py), and [`peer review/claude-review-comparison.md`](peer%20review/claude-review-comparison.md) — unanchored person-day analysis from `data/wikidata_combined_sl25.csv` alone (`15-yr` trailing log-linear trend, `18` robustness variants, positive controls, statistical power / MDE).
 
-> **Status Note:** This document sets out our formal response and planned v2 revisions. **No code, data, or report changes have been executed yet** pending review sign-off.
+> **Status Note (Updated 11 December 2026):** This v1→v2 response record is preserved from the frozen `v1` baseline. Following acceptance of the dated retrospective v2 protocol ([`V2_ANALYSIS_PLAN.md`](https://github.com/Seymo98/dead-celebrity/blob/dc4283c87c4250764d8d65c15485b34e221f8853/V2_ANALYSIS_PLAN.md), commit `dc4283c87c4250764d8d65c15485b34e221f8853`, [`#2`](https://github.com/Seymo98/dead-celebrity/pull/2)), the full v2 pipeline has been implemented and reproduced on the frozen CSV, and the typographical error in row 4 of the table below (`0.997` → `0.957` for `304 / 317.503`) has been corrected. See [`report.md`](report.md) for the complete v2 results.
 
 ---
 
@@ -22,7 +22,7 @@ We thank all three reviewers for an unusually thorough, reproducible audit. Thre
 | **Original v1: Fixed `1980–2025` age rates** | 18–110 (cal.) | 304 | 318.6 | 0.954 | — | — |
 | **Original v1: Global Quadratic NB2** | 18–110 (cal.) | 304 | 335.0 | 0.907 | 286–387 | 0.231 |
 | **Referee #2 (Grok): Penalized Poisson GAM** | 18–110 (cal.) | 304 | 302.1 | 1.006 | 254–356 | — |
-| **Referee #1 (Codex): Trailing 10-yr constant SMR** | 18–110 (cal.) | 304 | 317.5 | 0.997 | 272–366 | 0.597 |
+| **Referee #1 (Codex): Trailing 10-yr constant SMR** | 18–110 (cal.) | 304 | 317.5 | 0.957 | 272–366 | 0.597 |
 | **Blind Replication (Claude): Trailing 15-yr log-linear** | 0–99 (person-days) | 298 | 310.7 | 0.959 | 256–365 | 0.625 |
 | **Codex Refit of Claude: Attained ages 18–110** | 18–110 (person-days) | 304 | 320.6 | 0.948 | 264–377 | 0.536 |
 
